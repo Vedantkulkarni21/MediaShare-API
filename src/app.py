@@ -3,7 +3,7 @@ import tempfile
 from fastapi import FastAPI, HTTPException, File, UploadFile, Form, Depends
 from .schemas import postCreate
 
-from src.db import Post, create_db_and_tables, get_async_session
+from src.db import Post, User, create_db_and_tables, get_async_session
 from sqlalchemy.ext.asyncio import AsyncSession 
 from contextlib import asynccontextmanager
 from sqlalchemy import select
@@ -12,6 +12,10 @@ import shutil
 import os
 import uuid
 import tempfile
+from .users import current_active_user, auth_backend, fastapi_users
+from .schemas import UserRead, UserCreate
+import traceback
+from sqlalchemy.orm import selectinload
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -20,11 +24,28 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 
+app.include_router(
+    fastapi_users.get_auth_router(auth_backend), prefix="/auth/jwt", tags=["auth"]
+)
+app.include_router(
+    fastapi_users.get_register_router(UserRead, UserCreate), prefix="/auth", tags=["auth"]
+)
+app.include_router(
+    fastapi_users.get_users_router(UserRead, UserCreate), prefix="/users", tags=["users"]
+)
+app.include_router(
+    fastapi_users.get_reset_password_router(), prefix="/auth", tags=["auth"]
+)
+app.include_router(
+    fastapi_users.get_verify_router(UserRead), prefix="/auth", tags=["auth"]   
+)
+
 
 @app.post("/upload")
 async def upload_file(
     file: UploadFile = File(...),
     caption: str = Form(""),
+    user: User = Depends(current_active_user),
     session: AsyncSession = Depends(get_async_session)
     ):
 
@@ -43,16 +64,27 @@ async def upload_file(
             )
             
         post = Post(
+            user_id=user.id,
+            username = user.username,
             caption=caption,
             url=upload_result.url,
-            file_type="photo",
-            file_name="dummy_name"
+            file_type="video" if file.content_type.startswith("video") else "image",
+            file_name=upload_result.name
         )
         session.add(post)
         await session.commit()
         await session.refresh(post)
     
+        return {
+            "message": "Upload successful",
+            "post_id": post.id,
+            "url": upload_result.url
+        }
+
+    # except Exception as e:
+    #     raise HTTPException(status_code=500, detail=str(e))
     except Exception as e:
+        traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
     finally:
         if temp_file_path and os.path.exists(temp_file_path):
@@ -61,9 +93,14 @@ async def upload_file(
 
 @app.get("/feed")
 async def get_feed(
-    session: AsyncSession = Depends(get_async_session)
+    session: AsyncSession = Depends(get_async_session),
+    user: User = Depends(current_active_user)
     ):
-    result = await session.execute(select(Post).order_by(Post.created_at.desc()))
+    result = await session.execute(
+        select(Post)
+        .options(selectinload(Post.user))
+        .order_by(Post.created_at.desc())
+    )
     posts = [row[0] for row in result.all()]
 
     posts_data = []
@@ -75,57 +112,38 @@ async def get_feed(
                 "url": post.url,
                 "file_type": post.file_type,
                 "file_name": post.file_name,
-                "created_at": post.created_at.isoformat()
+                "created_at": post.created_at.isoformat(),
+                "is_owner": post.user_id == user.id,
+                "username": post.user.username
             }
         )
     return {"posts": posts_data}
 
-# text_posts = {
-#     1: {"title": "Introduction to Python", "content": "Python is a versatile programming language."},
-#     2: {"title": "Getting Started with FastAPI", "content": "FastAPI helps build APIs quickly."},
-#     3: {"title": "Understanding REST APIs", "content": "REST is an architectural style for web services."},
-#     4: {"title": "Working with Databases", "content": "Databases store and manage application data."},
-#     5: {"title": "Learning SQLAlchemy", "content": "SQLAlchemy is a powerful Python ORM."},
-#     6: {"title": "Async Programming", "content": "Async code improves performance for I/O tasks."},
-#     7: {"title": "Deploying to GCP", "content": "Google Cloud Platform offers scalable hosting."},
-#     8: {"title": "Using Docker", "content": "Docker packages applications into containers."},
-#     9: {"title": "Authentication Basics", "content": "Authentication verifies user identity."},
-#     10: {"title": "API Security", "content": "Secure APIs using tokens and proper validation."}
-# }
 
-# @app.get("/")
-# def home():
-#     return {"message": "Welcome to the Text Posts API!"}
+@app.delete("/delete/{post_id}")
+async def delete_post(
+    post_id: str,
+    session: AsyncSession = Depends(get_async_session),
+    user: User = Depends(current_active_user)
+):
+    try:
+        post_uuid = uuid.UUID(post_id)
+        
+        result = await session.execute(
+            select(Post).where(Post.id == post_uuid))
 
-# @app.get("/get_all_posts")
-# def get_all_posts():
-#     return text_posts
+        post = result.scalars().first()
 
-# @app.get("/get_post/{post_id}")
-# def get_post(post_id: int):
-#     if(post_id not in text_posts):
-#         raise HTTPException(status_code=404, detail="Post not found")
-#     return text_posts.get(post_id)
+        if not post:
+            raise HTTPException(status_code=404, detail="Post not found")
+        
+        if post.user_id != user.id:
+            raise HTTPException(status_code=403, detail="Not authorized to delete this post")
 
-# # if query parameter is set to =None it becomes optional.
-# @app.get("/get_limit_posts")
-# def get_limit_posts(limit: int = None):
-#     if limit:
-#         return list(text_posts.values())[:limit]
-#     return text_posts
- 
-# @app.post("/create_post")
-# def create_post(post: postCreate):
-#     new_post = {"title": post.title, "content": post.content}
-#     text_posts[max(text_posts.keys()) + 1] = new_post
-#     return {
-#     "post": new_post,
-#     "message": "Post created successfully!"
-#     }
+        await session.delete(post)
+        await session.commit()
 
-# @app.delete("/delete_post/{post_id}")
-# def dete_post(post_id: int):
-#     if(post_id not in text_posts):
-#         raise HTTPException(status_code=404, detail="Post not found")
-#     del text_posts[post_id] 
-#     return {"message": "post deleted sucessfully"}
+        return {"message": "Post deleted successfully"}
+    
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
